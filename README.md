@@ -66,7 +66,7 @@ flowchart LR
     W -->|read / update status| R
     W --> L{{Sliding-window limiter<br/>45 req / 10 s}}
     L --> P[External provider<br/>POST /v1/notify]
-    W -. retry timer<br/>loop.call_later .-> Q
+    W -.->|"retry timer (loop.call_later)"| Q
 ```
 
 ```
