@@ -1,3 +1,8 @@
-﻿from fastapi import FastAPI
+from fastapi import FastAPI
 
-app = FastAPI(title="Notification Service (Technical Test)")
+
+def create_app() -> FastAPI:
+    return FastAPI(title="Notification Service (Technical Test)")
+
+
+app = create_app()
