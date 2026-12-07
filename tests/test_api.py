@@ -128,10 +128,26 @@ def test_process_does_not_wait_for_provider() -> None:
 def test_provider_errors_never_surface_to_client() -> None:
     with make_client(error_handler) as client:
         id = create(client)
-        assert client.post(f"/v1/requests/{id}/process").status_code in (200, 202)
-        deadline = time.perf_counter() + 0.5
-        while time.perf_counter() < deadline:
+        assert client.post(f"/v1/requests/{id}/process").status_code == 202
+        deadline = time.perf_counter() + 2.0
+        status = None
+        while status != "failed" and time.perf_counter() < deadline:
             response = client.get(f"/v1/requests/{id}")
             assert response.status_code == 200
-            assert response.json()["status"] in VALID_STATUSES
-            time.sleep(0.05)
+            status = response.json()["status"]
+            assert status in VALID_STATUSES
+            time.sleep(0.02)
+        assert status == "failed"
+
+
+def test_unhandled_exception_returns_500_internal_error() -> None:
+    app = create_app(SETTINGS, provider_transport=httpx.MockTransport(ok_handler))
+
+    @app.get("/boom")
+    async def boom() -> None:
+        raise RuntimeError("boom")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/boom")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "internal error"}
