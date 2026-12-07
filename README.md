@@ -58,7 +58,7 @@ from unexpected errors) and the API through the real app factory.
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TD
     C[Client] -->|HTTP| API[FastAPI API]
     API -->|create / read| R[(In-memory repository)]
     API -->|enqueue id| Q[[asyncio.Queue]]
