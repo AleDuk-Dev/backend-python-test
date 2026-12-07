@@ -15,8 +15,9 @@ The problem statement is in [`docs/ENUNCIADO.md`](docs/ENUNCIADO.md) (Spanish).
 - A pool of async workers drains the queue, throttled by a client-side sliding-window limiter
   set below the provider's quota, with retries and exponential backoff for transient errors.
 
-Under the k6 load (about 100 creations/s against a provider that accepts about 5/s), the API
-answers in about 1 ms and every check passes. A backlog builds up and drains afterwards with
+Under the k6 load (about 2,700 notifications created in under a minute, roughly 55-65/s on
+average and more at the 200-VU peak, against a provider that accepts about 5/s), the API answers
+in about 1 ms and every check passes. A backlog builds up and drains afterwards with
 nothing lost (see [Results](#results)).
 
 ## Running it
@@ -37,12 +38,12 @@ Everything is configurable with `NOTIF_*` environment variables (`app/notificati
 `NOTIF_WORKERS` (4), `NOTIF_RATE_LIMIT_MAX` (45), `NOTIF_RATE_LIMIT_WINDOW` (10 s),
 `NOTIF_MAX_ATTEMPTS` (5), `NOTIF_BACKOFF_BASE` (0.5 s), `NOTIF_BACKOFF_CAP` (30 s),
 `NOTIF_CONNECT_TIMEOUT` (2 s), `NOTIF_READ_TIMEOUT` (5 s), `NOTIF_PROVIDER_URL`, `NOTIF_API_KEY`.
-Invalid values fail at startup.
+Unparseable values, and out-of-range worker/limiter values, fail at startup.
 
 ## Testing
 
 ```bash
-python -m venv .venv
+python -m venv .venv          # Python 3.12+
 .venv/Scripts/activate        # Windows; on Linux/macOS: source .venv/bin/activate
 pip install -r requirements-dev.txt
 pytest                        # 78 tests, < 1 s, no network: the provider is stubbed with httpx.MockTransport
@@ -50,7 +51,7 @@ ruff check .
 mypy --strict app
 ```
 
-The tests cover the state machine, the repository, the response classification, the limiter
+The tests cover the settings, the state machine, the repository, the response classification, the limiter
 (with an injected clock), the backoff, the dispatcher (retries, 429s, give-up, dedupe, recovery
 from unexpected errors) and the API through the real app factory.
 
@@ -87,7 +88,7 @@ Request flow:
 
 1. `POST /v1/requests` validates the body (422 on bad input), stores the notification as `queued`
    and returns its id.
-2. `POST /process` marks it `enqueued` and puts the id on the queue. Calling it again while it is
+2. `POST /process` sets an internal `enqueued` flag (the status stays `queued`) and puts the id on the queue. Calling it again while it is
    pending does not enqueue it twice. If it has already finished, the call returns `200` with the
    final status.
 3. A worker takes the id, waits for a limiter slot, moves it to `processing` and calls the provider
@@ -121,10 +122,10 @@ Every transition goes through `state.transition()`, which rejects anything not i
 | Provider outcome | Classification | Action |
 |---|---|---|
 | Any `2xx` | Delivered | `sent`, store `provider_id`. A malformed body still counts as delivered, because resending would duplicate. |
-| `429` | Rate limited | Back to `queued`, re-enqueued after U[1, 2) s. **Does not consume an attempt.** |
-| `500`+, `408` | Retryable | Attempt +1. Backoff with full jitter `U(0, min(30, 0.5 * 2^(n-1)))` s. After 5 attempts: `failed`. |
+| `429` | Rate limited | Back to `queued`, re-enqueued after a uniformly random delay in [1, 2) s. **Does not consume an attempt.** |
+| `500`+, `408` | Retryable | Attempt +1. Backoff with full jitter: a uniformly random delay in `[0, min(30, 0.5 * 2^(n-1)))` s. After 5 attempts: `failed`. |
 | Timeout, connection/network error | Retryable | Same as above. |
-| Other `4xx` (401, 403, 422...) | Permanent | `failed` immediately. Retrying cannot fix a bad key or a bad payload. |
+| Anything else (other `4xx` such as 401, 403, 422; `3xx`) | Permanent | `failed` immediately. Retrying cannot fix a bad key or a bad payload. |
 | Unexpected exception in the worker | Retryable (`internal error`) | Logged with traceback, same retry path. |
 
 On the API side, unknown ids return `404`, invalid bodies return `422`, and any unhandled
@@ -154,8 +155,9 @@ exception becomes a JSON `500` through a global handler. Stack traces are never 
   example a timeout after it processed the request), we retry and the message may go out twice.
   The alternative, at-most-once, would silently lose notifications. The provider has no
   idempotency key, so our id is sent as `trace_id` to allow deduplication or tracing downstream.
-- **A backlog under load is expected.** k6 creates about 100 notifications/s, and the provider
-  accepts at most 5/s, so no design can deliver them in real time. The goal is to accept
+- **A backlog under load is expected.** The k6 run creates about 2,700 notifications in under a
+  minute (roughly 55-65/s on average, more at the 200-VU peak), and the provider accepts about
+  5/s, so no design can deliver them in real time. The goal is to accept
   everything fast, never drop anything, and drain at the maximum sustainable rate. `queued` is a
   valid answer during the test, and k6 checks it as such.
 - **Idempotent `/process`.** Repeating the call is safe: it never enqueues twice, and the status
@@ -170,6 +172,9 @@ exception becomes a JSON `500` through a global handler. Stack traces are never 
   `processing`. A stopped dispatcher can't be restarted.
 - Running several uvicorn workers would split the state between processes: one process wouldn't
   find ids created in another.
+- 429s don't consume attempts and are not capped. If the provider rate-limited forever, a
+  notification would stay `queued` and be retried every 1-2 s. A production version would cap
+  them or use an adaptive limiter.
 - No metrics endpoint. Observability is limited to logs.
 
 ## What I would do with more time
@@ -221,12 +226,13 @@ Backlog drain after the test (the 2743 notifications created by k6):
 | +0 min | 2410 | 3 | 330 | 0 |
 | +3 min | 1493 | 0 | 1250 | 0 |
 | +6 min | 531 | 5 | 2207 | 0 |
+| +9 min | 125 | 0 | 2618 | 0 |
 | +12 min | 0 | 0 | 2743 | 0 |
 
 According to the provider log, it received 3056 calls: 2753 deliveries (the 2743 from k6 plus 10
 created by hand afterwards) and 303 random 500s, all recovered by retries. There were **0 429s**:
-the client-side limiter kept every call within the quota, at a sustained rate of about 4.5
-requests/s, which is the configured 45/10 s.
+the client-side limiter kept every call within the quota, at a sustained rate of about 4.3
+requests/s, close to the configured 45 / 10 s ceiling.
 
 ### Quirks found in the provided repository
 
