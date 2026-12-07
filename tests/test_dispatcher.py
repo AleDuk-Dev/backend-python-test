@@ -78,6 +78,26 @@ async def make_dispatcher(repo: InMemoryRepository) -> AsyncIterator[Factory]:
             await dispatcher.stop()
 
 
+def unstarted_dispatcher(repo: InMemoryRepository, provider: FakeProvider) -> Dispatcher:
+    return Dispatcher(
+        repo,
+        provider,
+        NoopLimiter(),
+        workers=1,
+        max_attempts=5,
+        backoff=lambda attempt: 0.0,
+        rate_limited_delay=lambda: 0.0,
+    )
+
+
+async def wait_for_pending_retry(dispatcher: Dispatcher) -> None:
+    for _ in range(100):
+        if dispatcher._timers:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("no retry was scheduled")
+
+
 async def submit(repo: InMemoryRepository, dispatcher: Dispatcher) -> str:
     n = Notification.new("user@example.com", "hello", "email")
     await repo.add(n)
@@ -150,19 +170,32 @@ async def test_permanent_fails_immediately(
     assert len(provider.calls) == 1
 
 
-async def test_double_request_processing_enqueues_once(
-    repo: InMemoryRepository, make_dispatcher: Factory
-) -> None:
-    provider = FakeProvider([Delivered("p-1")])
-    dispatcher = make_dispatcher(provider)
+async def test_double_request_processing_enqueues_once(repo: InMemoryRepository) -> None:
+    dispatcher = unstarted_dispatcher(repo, FakeProvider())
     n = Notification.new("user@example.com", "hello", "email")
     await repo.add(n)
 
     await asyncio.gather(dispatcher.request_processing(n.id), dispatcher.request_processing(n.id))
-    await wait_for_status(repo, n.id, Status.SENT)
-    await asyncio.sleep(0.05)  # give a duplicate, if any, time to reach the provider
 
-    assert provider.calls == [n.id]
+    assert dispatcher._queue.qsize() == 1
+    assert n.enqueued is True
+
+
+async def test_request_processing_while_retry_pending_is_noop(
+    repo: InMemoryRepository, make_dispatcher: Factory
+) -> None:
+    provider = FakeProvider([Retryable("http 500")])
+    dispatcher = make_dispatcher(provider, backoff=lambda attempt: 60.0)
+    id = await submit(repo, dispatcher)
+    await wait_for_pending_retry(dispatcher)
+
+    returned = await dispatcher.request_processing(id)
+
+    assert returned is not None
+    assert returned.status == Status.QUEUED
+    assert returned.enqueued is True
+    assert dispatcher._queue.qsize() == 0
+    assert len(provider.calls) == 1
 
 
 async def test_request_processing_on_terminal_is_noop(
@@ -174,8 +207,8 @@ async def test_request_processing_on_terminal_is_noop(
     await wait_for_status(repo, id, Status.SENT)
 
     returned = await dispatcher.request_processing(id)
-    await asyncio.sleep(0.05)
 
+    assert dispatcher._queue.qsize() == 0
     assert returned is not None
     assert returned.status == Status.SENT
     assert returned.enqueued is False
@@ -251,10 +284,7 @@ async def test_stop_is_clean(repo: InMemoryRepository) -> None:
     dispatcher.start()
     tasks = list(dispatcher._tasks)
     id = await submit(repo, dispatcher)
-    for _ in range(100):  # wait for the 60 s retry to be scheduled
-        if dispatcher._timers:
-            break
-        await asyncio.sleep(0.01)
+    await wait_for_pending_retry(dispatcher)
     timers = list(dispatcher._timers)
     assert len(timers) == 1
     n = await repo.get(id)
@@ -266,3 +296,12 @@ async def test_stop_is_clean(repo: InMemoryRepository) -> None:
     assert all(t.cancelled() for t in timers)
     assert not dispatcher._timers
     assert all(task.done() for task in tasks)
+
+
+async def test_start_after_stop_raises(repo: InMemoryRepository) -> None:
+    dispatcher = unstarted_dispatcher(repo, FakeProvider())
+    dispatcher.start()
+    await dispatcher.stop()
+
+    with pytest.raises(RuntimeError):
+        dispatcher.start()

@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Callable
-from typing import Protocol
+from typing import Protocol, assert_never
 
 from notifications.models import Notification, Status
 from notifications.provider_client import (
@@ -59,6 +59,7 @@ class Dispatcher:
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._tasks: list[asyncio.Task[None]] = []
         self._timers: set[asyncio.TimerHandle] = set()
+        self._started = False
 
     async def request_processing(self, id: str) -> Notification | None:
         """Enqueue `id` unless it is unknown, terminal or already enqueued. Never blocks."""
@@ -67,21 +68,29 @@ class Dispatcher:
             return None
         if n.status in TERMINAL or n.enqueued:
             return n
-        # No await between the check above and this flag: concurrent callers can't both enqueue.
+        # Dedupe relies on the repo returning the shared live object and on there being no
+        # await between the check above and this flag: concurrent callers can't both enqueue.
         n.enqueued = True
         await self._repo.save(n)
         self._queue.put_nowait(id)
         return n
 
     def start(self) -> None:
-        if self._tasks:
+        """Launch the workers. A dispatcher can be started only once."""
+        if self._started:
             raise RuntimeError("dispatcher already started")
+        self._started = True
         self._tasks = [
             asyncio.create_task(self._worker(), name=f"dispatcher-worker-{i}")
             for i in range(self._workers)
         ]
 
     async def stop(self) -> None:
+        """Cancel retry timers and workers and wait for them. Safe to call twice.
+
+        A stopped dispatcher is not meant to be restarted: in-flight sends and pending
+        retries are dropped at shutdown, which is acceptable for the in-memory store.
+        """
         for timer in self._timers:
             timer.cancel()
         self._timers.clear()
@@ -122,6 +131,8 @@ class Dispatcher:
                 await self._retry_or_fail(n, reason)
             case Permanent(reason=reason):
                 await self._fail(n, reason)
+            case _:
+                assert_never(result)
 
     async def _recover(self, id: str) -> None:
         """Put a notification whose handling blew up back on track, never raising."""
