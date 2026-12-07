@@ -22,7 +22,7 @@ def test_backoff_huge_attempt_does_not_overflow() -> None:
 
 
 def test_backoff_rejects_attempt_below_one() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="attempt"):
         backoff_delay(0, base=0.5, cap=30.0)
 
 
